@@ -95,3 +95,267 @@
 # {'type': 'cm_matrix', 'dataset': 'train', 'true_0': {"predicted_0": 15562, "predicte_1": 666}, 'true_1': {"predicted_0": 3333, "predicted_1": 1444}}
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
+# %% [markdown]
+# # 1. Importación de librerías y configuración
+
+# %%
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.model_selection import GridSearchCV
+from sklearn.decomposition import PCA
+from sklearn.svm import SVC
+from sklearn.metrics import (
+    balanced_accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+)
+import zipfile
+import pickle
+import gzip
+import json
+import os
+import pandas as pd
+
+
+# %% [markdown]
+# # 2. Limpieza y preparación de datos
+
+# %%
+def limpiar_datos(datos: pd.DataFrame) -> pd.DataFrame:
+    datos = datos.copy()
+    datos = datos.drop("ID", axis=1)
+    datos = datos.rename(columns={"default payment next month": "default"})
+    datos = datos.dropna()
+    datos = datos[(datos["EDUCATION"] != 0) & (datos["MARRIAGE"] != 0)]
+    datos.loc[datos["EDUCATION"] > 4, "EDUCATION"] = 4
+    return datos
+
+
+def cargar_dataset_desde_zip(zip_path: str, inner_csv: str) -> pd.DataFrame:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        with zf.open(inner_csv) as f:
+            return pd.read_csv(f)
+
+
+# %% [markdown]
+# # 3. Definición del pipeline SVM + PCA + selección de características
+
+# %%
+def modelo() -> Pipeline:
+    categoricas = ["SEX", "EDUCATION", "MARRIAGE"]
+    numericas = [
+        "LIMIT_BAL", "AGE",
+        "PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6",
+        "BILL_AMT1", "BILL_AMT2", "BILL_AMT3", "BILL_AMT4", "BILL_AMT5", "BILL_AMT6",
+        "PAY_AMT1", "PAY_AMT2", "PAY_AMT3", "PAY_AMT4", "PAY_AMT5", "PAY_AMT6",
+    ]
+
+    preprocesador = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(handle_unknown="ignore"), categoricas),
+            ("scaler", StandardScaler(), numericas),
+        ],
+        remainder="passthrough",
+    )
+
+    selector = SelectKBest(score_func=f_classif)
+
+    pipeline = Pipeline(
+        steps=[
+            ("preprocesador", preprocesador),
+            ("pca", PCA()),
+            ("seleccionar_k_mejores", selector),
+            ("clasificador", SVC(kernel="rbf", random_state=42)),
+        ]
+    )
+    return pipeline
+
+
+def hiperparametros(
+    modelo: Pipeline,
+    n_divisiones: int,
+    x_entrenamiento: pd.DataFrame,
+    y_entrenamiento: pd.Series,
+    puntuacion: str,
+) -> GridSearchCV:
+    estimador = GridSearchCV(
+        estimator=modelo,
+        param_grid={
+            "pca__n_components": [20, 21],
+            "seleccionar_k_mejores__k": [12],
+            "clasificador__kernel": ["rbf"],
+            "clasificador__gamma": [0.099],
+        },
+        cv=n_divisiones,
+        refit=True,
+        verbose=0,
+        return_train_score=False,
+        scoring=puntuacion,
+    )
+    estimador.fit(x_entrenamiento, y_entrenamiento)
+    return estimador
+
+
+# %% [markdown]
+# # 4. Métricas y matrices de confusión
+
+# %%
+def metricas(
+    modelo,
+    x_entrenamiento: pd.DataFrame,
+    y_entrenamiento: pd.Series,
+    x_prueba: pd.DataFrame,
+    y_prueba: pd.Series,
+):
+    y_pred_ent = modelo.predict(x_entrenamiento)
+    y_pred_test = modelo.predict(x_prueba)
+
+    metricas_entrenamiento = {
+        "type": "metrics",
+        "dataset": "train",
+        "precision": precision_score(y_entrenamiento, y_pred_ent, average="binary"),
+        "balanced_accuracy": balanced_accuracy_score(y_entrenamiento, y_pred_ent),
+        "recall": recall_score(y_entrenamiento, y_pred_ent, average="binary"),
+        "f1_score": f1_score(y_entrenamiento, y_pred_ent, average="binary"),
+    }
+
+    metricas_prueba = {
+        "type": "metrics",
+        "dataset": "test",
+        "precision": precision_score(y_prueba, y_pred_test, average="binary"),
+        "balanced_accuracy": balanced_accuracy_score(y_prueba, y_pred_test),
+        "recall": recall_score(y_prueba, y_pred_test, average="binary"),
+        "f1_score": f1_score(y_prueba, y_pred_test, average="binary"),
+    }
+
+    return metricas_entrenamiento, metricas_prueba
+
+
+def matriz(
+    modelo,
+    x_entrenamiento: pd.DataFrame,
+    y_entrenamiento: pd.Series,
+    x_prueba: pd.DataFrame,
+    y_prueba: pd.Series,
+):
+    y_pred_ent = modelo.predict(x_entrenamiento)
+    y_pred_test = modelo.predict(x_prueba)
+
+    cm_ent = confusion_matrix(y_entrenamiento, y_pred_ent)
+    tn_e, fp_e, fn_e, tp_e = cm_ent.ravel()
+
+    cm_test = confusion_matrix(y_prueba, y_pred_test)
+    tn_t, fp_t, fn_t, tp_t = cm_test.ravel()
+
+    matriz_entrenamiento = {
+        "type": "cm_matrix",
+        "dataset": "train",
+        "true_0": {
+            "predicted_0": int(tn_e),
+            "predicted_1": int(fp_e),
+        },
+        "true_1": {
+            "predicted_0": int(fn_e),
+            "predicted_1": int(tp_e),
+        },
+    }
+
+    matriz_prueba = {
+        "type": "cm_matrix",
+        "dataset": "test",
+        "true_0": {
+            "predicted_0": int(tn_t),
+            "predicted_1": int(fp_t),
+        },
+        "true_1": {
+            "predicted_0": int(fn_t),
+            "predicted_1": int(tp_t),
+        },
+    }
+
+    return matriz_entrenamiento, matriz_prueba
+
+
+# %% [markdown]
+# # 5. Guardado del modelo y de las métricas
+
+# %%
+def guardar_modelo(modelo, path: str = "files/models/model.pkl.gz") -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with gzip.open(path, "wb") as f:
+        pickle.dump(modelo, f)
+
+
+def guardar_metricas(metricas_lista, path: str = "files/output/metrics.json") -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        for metrica in metricas_lista:
+            f.write(json.dumps(metrica) + "\n")
+
+
+# %% [markdown]
+# # 6. Ejecución completa del flujo
+
+# %%
+def main():
+    # Paso 1: carga desde ZIP (mismos nombres internos que tu código original)
+    datos_prueba = cargar_dataset_desde_zip(
+        "files/input/test_data.csv.zip",
+        "test_default_of_credit_card_clients.csv",
+    )
+    datos_entrenamiento = cargar_dataset_desde_zip(
+        "files/input/train_data.csv.zip",
+        "train_default_of_credit_card_clients.csv",
+    )
+
+    # Paso 2: limpieza
+    datos_prueba_limpios = limpiar_datos(datos_prueba)
+    datos_entrenamiento_limpios = limpiar_datos(datos_entrenamiento)
+
+    # Paso 3: división X / y
+    x_entrenamiento = datos_entrenamiento_limpios.drop("default", axis=1)
+    y_entrenamiento = datos_entrenamiento_limpios["default"]
+
+    x_prueba = datos_prueba_limpios.drop("default", axis=1)
+    y_prueba = datos_prueba_limpios["default"]
+
+    # Paso 4: modelo + búsqueda de hiperparámetros
+    pipe = modelo()
+    mejor_modelo = hiperparametros(
+        pipe,
+        n_divisiones=10,
+        x_entrenamiento=x_entrenamiento,
+        y_entrenamiento=y_entrenamiento,
+        puntuacion="balanced_accuracy",
+    )
+
+    # Paso 5: guardar modelo
+    guardar_modelo(mejor_modelo)
+
+    # Paso 6: métricas
+    metricas_entrenamiento, metricas_prueba = metricas(
+        mejor_modelo, x_entrenamiento, y_entrenamiento, x_prueba, y_prueba
+    )
+
+    matriz_entrenamiento, matriz_prueba = matriz(
+        mejor_modelo, x_entrenamiento, y_entrenamiento, x_prueba, y_prueba
+    )
+
+    # Paso 7: guardar métricas y matrices
+    guardar_metricas(
+        [
+            metricas_entrenamiento,
+            metricas_prueba,
+            matriz_entrenamiento,
+            matriz_prueba,
+        ]
+    )
+
+
+# %%
+if __name__ == "__main__":
+    main()
